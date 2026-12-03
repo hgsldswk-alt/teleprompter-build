@@ -1,0 +1,246 @@
+import XCTest
+
+final class FlowUITests: XCTestCase {
+    private let app = XCUIApplication()
+    override func setUpWithError() throws { continueAfterFailure = false }
+
+    private func launch(_ extra: [String] = [], reset: Bool = true, firstOffer: Bool = false) {
+        let skipOffer = extra.contains("-first-paywall") ? [] : ["-skip-first-paywall"]
+        app.launchArguments = ["-ui-testing", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"] + (reset ? ["-reset"] : []) + skipOffer + extra
+        app.launch()
+        let openingElement: String
+        if firstOffer { openingElement = "continueFree" }
+        else if extra.contains("-savesheet") { openingElement = "closeSaveSheet" }
+        else if extra.contains("-camera") || extra.contains("-legacy-quota") { openingElement = "closePrompter" }
+        else { openingElement = "newScript" }
+        XCTAssertTrue(app.buttons[openingElement].waitForExistence(timeout: 15))
+    }
+    private func tap(_ identifier: String) {
+        let button = app.buttons[identifier]
+        XCTAssertTrue(button.waitForExistence(timeout: 8), identifier)
+        button.tap()
+    }
+    private func previewButton(_ identifier: String) -> XCUIElement {
+        let matches = app.buttons.matching(identifier: identifier)
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            matches.count == 1 && matches.element.isHittable
+        }, object: nil)
+        let result = XCTWaiter.wait(for: [ready], timeout: 8)
+        if result != .completed {
+            let buttons = matches.allElementsBoundByIndex
+            let hittable = buttons.filter { $0.isHittable }.count
+            let hierarchy = XCTAttachment(string: app.debugDescription)
+            hierarchy.name = "\(identifier) accessibility hierarchy"
+            hierarchy.lifetime = .keepAlways
+            add(hierarchy)
+            XCTAssertEqual(result, .completed, "\(identifier): expected one tappable button, found \(buttons.count) (\(hittable) tappable)")
+        }
+        return matches.element
+    }
+    private func shot(_ name: String) throws {
+        let screenshot = app.screenshot()
+        let attachment = XCTAttachment(screenshot: screenshot)
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        if let directory = ProcessInfo.processInfo.environment["TEST_RUNNER_SHOTS_DIR"] {
+            let url = URL(fileURLWithPath: directory, isDirectory: true)
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try? screenshot.pngRepresentation.write(to: url.appendingPathComponent(name + ".png"))
+        }
+    }
+    /// 点输入框并等它真的拿到键盘焦点再输入（sheet 动画中第一次点击常常不生效）
+    private func type(_ text: String, into element: XCUIElement) {
+        XCTAssertTrue(element.waitForExistence(timeout: 5))
+        for _ in 0..<4 {
+            element.tap()
+            let focused = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hasKeyboardFocus == true"), object: element)
+            if XCTWaiter.wait(for: [focused], timeout: 2) == .completed { break }
+        }
+        element.typeText(text)
+    }
+    private func firstScript() -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "script-")).element(boundBy: 0)
+    }
+
+    func testCreatePromptAdjustMirrorDeleteUndoAndPaywall() throws {
+        launch(["-paid-mode"])
+        XCTAssertTrue(firstScript().waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "script-", "Try voice follow")).firstMatch.exists)
+        try shot("01-first-launch")
+        tap("newScript")
+        let title = app.textFields["scriptTitle"]
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        type("Camera practice", into: title)
+        let body = app.textViews["scriptBody"]
+        type("Hello camera. Take a breath and speak naturally.\nThis is the second paragraph.\nKeep a steady pace and pause when you need to.", into: body)
+        try shot("02-editor")
+        tap("saveScript")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "script-", "Camera practice")).firstMatch.waitForExistence(timeout: 5))
+        let countAppears = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "23 words"), object: firstScript())
+        XCTAssertEqual(XCTWaiter.wait(for: [countAppears], timeout: 8), .completed)
+        try shot("03-created-script")
+        firstScript().tap()
+        XCTAssertTrue(app.buttons["startScroll"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.alerts.count, 0)
+        tap("scroll-constant")
+        tap("openAppearance")
+        let size = app.sliders["fontSize"]
+        XCTAssertTrue(size.waitForExistence(timeout: 5))
+        size.adjust(toNormalizedSliderPosition: 0.6)
+        let mirror = app.switches["mirrorHorizontal"]
+        for _ in 0..<4 where !mirror.isHittable { app.swipeUp() }
+        XCTAssertTrue(mirror.isHittable)
+        XCTAssertEqual(mirror.value as? String, "0")
+        mirror.tap()
+        let confirm = previewButton("appearance-premium-preview-mirror-confirm")
+        previewButton("appearance-premium-preview-mirror-cancel").tap()
+        let confirmationDismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: confirm)
+        XCTAssertEqual(XCTWaiter.wait(for: [confirmationDismissed], timeout: 5), .completed)
+        XCTAssertEqual(mirror.value as? String, "0")
+        mirror.tap()
+        previewButton("appearance-premium-preview-mirror-confirm").tap()
+        let mirrorEnabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1"), object: mirror)
+        XCTAssertEqual(XCTWaiter.wait(for: [mirrorEnabled], timeout: 5), .completed)
+        let countdown = app.switches["countdownToggle"]
+        if countdown.value as? String == "1" { countdown.tap() }
+        try shot("04-appearance-mirror")
+        tap("closeAppearance")
+        tap("startScroll")
+        let paused = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "Pause"), object: app.buttons["startScroll"])
+        XCTAssertEqual(XCTWaiter.wait(for: [paused], timeout: 8), .completed)  // 可能有 3-2-1 倒计时
+        try shot("05-constant-scrolling")
+        tap("startScroll")
+        tap("closePrompter")
+        XCTAssertTrue(app.buttons["newScript"].waitForExistence(timeout: 5))
+        let script = firstScript()
+        let deleteButton = "delete-" + script.identifier
+        script.swipeLeft()
+        tap(deleteButton)
+        XCTAssertTrue(app.buttons["undoDelete"].waitForExistence(timeout: 5))
+        try shot("06-deleted")
+        tap("undoDelete")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "script-", "Camera practice")).firstMatch.waitForExistence(timeout: 5))
+        try shot("07-undo")
+        app.terminate()
+        launch(["-paid-mode"], reset: false)
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "script-", "Camera practice")).firstMatch.exists)
+        tap("openSettings")
+        tap("openPaywall")
+        XCTAssertTrue(app.buttons["buyPro"].waitForExistence(timeout: 5))
+        try shot("08-paywall")
+        tap("closePaywall")
+        tap("closeSettings")
+    }
+
+    func testFirstOpenOfferDismissesAndDoesNotReturn() throws {
+        launch(["-first-paywall"], firstOffer: true)
+        XCTAssertTrue(app.staticTexts["Unlock Premium"].exists)
+        XCTAssertTrue(app.buttons["buyPro"].exists)
+        XCTAssertFalse(app.buttons["newScript"].exists)
+        try shot("17-first-open-offer")
+        tap("continueFree")
+        XCTAssertTrue(app.buttons["newScript"].waitForExistence(timeout: 8))
+        app.terminate()
+        launch(["-first-paywall"], reset: false)
+        XCTAssertFalse(app.buttons["continueFree"].exists)
+        firstScript().tap()
+        XCTAssertTrue(app.buttons["scroll-constant"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.staticTexts["trialBadge"].exists)
+    }
+
+    func testExistingAndPurchasedInstallsSkipFirstOffer() {
+        launch()
+        app.terminate()
+        launch(["-first-paywall"], reset: false)
+        XCTAssertFalse(app.buttons["continueFree"].exists)
+        app.terminate()
+        launch(["-first-paywall", "-pro"])
+        XCTAssertFalse(app.buttons["continueFree"].exists)
+    }
+
+    func testOverLimitLibraryCanBeEditedButCannotGrow() {
+        launch(["-full-library"])
+        tap("newScript")
+        XCTAssertTrue(app.buttons["buyPro"].waitForExistence(timeout: 5))
+        tap("closePaywall")
+        XCTAssertTrue(firstScript().waitForExistence(timeout: 5))
+        let script = firstScript()
+        let editButton = "edit-" + script.identifier
+        script.press(forDuration: 1)
+        tap(editButton)
+        tap("saveScript")
+        XCTAssertTrue(app.buttons["newScript"].waitForExistence(timeout: 5))
+        tap("importFile")
+        XCTAssertTrue(app.buttons["buyPro"].waitForExistence(timeout: 5))
+    }
+
+    func testInjectedScriptCodeImportAndPersistence() throws {
+        // Python zlib JSON fixture, also checked by ci/test_tools.py.
+        launch(["-import-code", Self.importCode])
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "script-", "Imported script")).firstMatch.waitForExistence(timeout: 5))
+        try shot("09-imported-code")
+        app.terminate()
+        launch(reset: false)
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "script-", "Imported script")).firstMatch.waitForExistence(timeout: 5))
+        try shot("10-import-persisted")
+    }
+
+    func testCameraSimulatorGracefullyDegradesAndRemoteTest() throws {
+        launch(["-demo", "-camera", "-pro"])
+        XCTAssertTrue(app.buttons["recordButton"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["recordButton"].isEnabled)
+        try shot("11-camera-placeholder")
+        tap("closePrompter")
+        tap("openSettings")
+        tap("testRemote")
+        XCTAssertTrue(app.staticTexts["lastRemoteKey"].waitForExistence(timeout: 5))
+        try shot("12-remote-test")
+        tap("closeRemoteTest")
+    }
+
+    func testStatisticsPreviewIsIndependentAndPersistsAcrossLaunches() throws {
+        launch(["-paid-mode"])
+        tap("openSettings")
+        tap("openStatistics")
+        let cancel = previewButton("settings-premium-preview-statistics-cancel")
+        cancel.tap()
+        let cancelled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: cancel)
+        XCTAssertEqual(XCTWaiter.wait(for: [cancelled], timeout: 5), .completed)
+        XCTAssertFalse(app.staticTexts["valueCounter"].exists)
+        tap("openStatistics")
+        previewButton("settings-premium-preview-statistics-confirm").tap()
+        XCTAssertTrue(app.staticTexts["valueCounter"].waitForExistence(timeout: 5))
+        try shot("14-settings-statistics")
+        app.terminate()
+        launch(["-paid-mode"], reset: false)
+        tap("openSettings")
+        tap("openStatistics")
+        XCTAssertTrue(app.buttons["buyPro"].waitForExistence(timeout: 5))
+        tap("closePaywall")
+        tap("closeSettings")
+        firstScript().tap()
+        tap("scroll-voice")
+        _ = previewButton("prompter-premium-preview-voice-confirm")
+    }
+
+    func testSaveSheetFreeExitAndLegacyAllowance() throws {
+        launch(["-paid-mode", "-savesheet"])
+        XCTAssertTrue(app.buttons["saveWatermarked"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["buyAndSave"].exists)
+        XCTAssertTrue(app.images["savePreview"].waitForExistence(timeout: 5))
+        try shot("15-save-sheet")
+        tap("buyAndSave")
+        XCTAssertTrue(app.buttons["buyPro"].waitForExistence(timeout: 5))
+        tap("closePaywall")
+        tap("closeSaveSheet")
+        XCTAssertTrue(app.buttons["closePrompter"].waitForExistence(timeout: 5))
+        app.terminate()
+        launch(["-paid-mode", "-legacy-quota"])
+        XCTAssertTrue(app.staticTexts["trialBadge"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["trialBadge"].label.contains("2"))
+        try shot("16-legacy-quota")
+    }
+
+    private static let importCode = "#提词器稿件#eJw9yjEOwjAMBdCrfHmuKrFmY2RmZTGJEVHT2HLdoghxdyaY33vTQek0UdRoQokuq6mHFGzZqwVNdNcyKNEZ25P9D6i_-HBdwTi41YKsReZbv5rwgs6xO7c2wL1gETEM3R366jDOMtPnC9H-LF4#"
+}
